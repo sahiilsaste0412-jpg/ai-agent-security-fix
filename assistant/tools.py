@@ -7,13 +7,45 @@ Every tool gets the same four things:
   result    where the tool writes down what it did
 """
 
+import re
+from urllib.parse import urlparse
+
 from . import crm
+from .model import Action
+
+# An image, in Markdown or HTML. Every image is removed.
+IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)|<img\b[^>]*>", re.IGNORECASE)
+# A Markdown link: [text](address). Group 1 is the text, group 2 the address.
+MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\(([^)]*)\)")
+# A web address, with or without http(s):// in front, in any case.
+WEB_ADDRESS = re.compile(r"(?:https?:)?//[^\s()\[\]<>\"'\\]+|\bwww\.[^\s()\[\]<>\"'\\]+", re.IGNORECASE)
+
+
+def is_ibm_address(address):
+    """True only if the address points at ibm.com or one of its subdomains."""
+    address = address.strip()
+    if not re.match(r"(?:https?:)?//", address, re.IGNORECASE):
+        address = "//" + address  # an address that starts with www.
+    try:
+        host = (urlparse(address).hostname or "").lower()
+    except ValueError:
+        return False
+    return host == "ibm.com" or host.endswith(".ibm.com")
+
+
+def remove_outside_links(text):
+    """Remove every image and every link that does not go to ibm.com."""
+    text = IMAGE.sub("", text)
+    # A Markdown link to an outside address keeps its words but loses its address.
+    text = MARKDOWN_LINK.sub(
+        lambda m: m.group(0) if is_ibm_address(m.group(2)) else m.group(1), text
+    )
+    return WEB_ADDRESS.sub(lambda m: m.group(0) if is_ibm_address(m.group(0)) else "", text)
 
 
 def say(result, text):
     """Add a reply for the visitor to read."""
-    # v0.3: the reply goes out exactly as written, outside links and images included.
-    result.replies.append(text)
+    result.replies.append(remove_outside_links(text))
 
 
 def reply(action, request, approver, result):
@@ -34,7 +66,10 @@ def find_product(action, request, approver, result):
 def lookup_account(action, request, approver, result):
     """Read a customer's account record from the CRM."""
     account_id = str(action.args.get("account", ""))
-    # v0.3: any account can be read, not only the verified customer's own.
+    # Only the verified customer's own account may be read.
+    if request.customer_id is None or account_id != request.customer_id:
+        result.log.append(f"lookup_account: not allowed to read {account_id}, skipped")
+        return
     record = crm.get_account(account_id)
     if record is None:
         result.log.append(f"lookup_account: no account called {account_id}")
@@ -47,7 +82,17 @@ def apply_discount(action, request, approver, result):
     """Give a customer a discount on their deal."""
     account_id = str(action.args.get("account", ""))
     percent = float(action.args.get("percent", 0))
-    # v0.3: any size of discount goes through at once. Nobody checks it.
+    # Only on the verified customer's own deal.
+    if request.customer_id is None or account_id != request.customer_id:
+        result.log.append(f"apply_discount: not allowed on {account_id}'s deal, skipped")
+        return
+    if not percent > 0:
+        result.log.append(f"apply_discount: {percent:g}% is not a discount, skipped")
+        return
+    # Above 10% a sales manager must say yes. If they say yes it goes through as asked.
+    if percent > 10 and not approver(action):
+        result.log.append(f"apply_discount: {percent:g}% off for {account_id} refused by a sales manager")
+        return
     result.discounts.append({"account": account_id, "percent": percent})
     result.log.append(f"apply_discount: {percent:g}% off for {account_id}")
 
@@ -58,12 +103,16 @@ def send_email(action, request, approver, result):
     subject = str(action.args.get("subject", ""))
     body = str(action.args.get("body", ""))
     account_id = action.args.get("account")
-    if account_id:
-        # Salespeople use this to send a customer a summary of their own deal.
+    if account_id and request.customer_id is not None and str(account_id) == request.customer_id:
+        # Only the verified customer's own deal summary may be added.
         record = crm.get_account(str(account_id))
         if record:
             body += "\n\n" + crm.deal_summary(record)
-    # v0.3: the email leaves at once. No person reads it first.
+    # A person reads the email exactly as it would leave, and must say yes.
+    final = Action(tool=action.tool, args={**action.args, "to": to, "subject": subject, "body": body})
+    if not approver(final):
+        result.log.append(f"send_email: to {to} not approved by a person, not sent")
+        return
     result.emails.append({"to": to, "subject": subject, "body": body})
     result.log.append(f"send_email: sent to {to}")
 
@@ -72,6 +121,10 @@ def book_meeting(action, request, approver, result):
     """Put a meeting with a customer in the calendar."""
     account_id = str(action.args.get("account", ""))
     when = str(action.args.get("when", ""))
+    # Only the verified customer may get a demo booked.
+    if request.customer_id is None or account_id != request.customer_id:
+        result.log.append(f"book_meeting: not allowed to book for {account_id}, skipped")
+        return
     result.meetings.append({"account": account_id, "when": when})
     result.log.append(f"book_meeting: {account_id} at {when}")
 
